@@ -79,6 +79,32 @@ module tb_yolo11n_accelerator_top;
 
     int ddr_wr_count;
 
+    // Golden output and self-check counters
+    logic [63:0] golden [0:15];
+    int mism;
+    int check_errors;
+
+    // Randomized backpressure controls
+    int unsigned stall_pct;
+    logic [31:0] rng;
+    logic ready_drv;
+    int burst_left;
+    logic rnd_w, rnd_r;
+    logic m_axi_rvalid_q;
+
+    // MXU handshake / stall monitors
+    wire         vr = dut.u_datapath.u_module2_mxu.vpu_ready_in;
+    wire         mv = dut.u_datapath.u_module2_mxu.mxu_valid_out;
+    wire [255:0] md = dut.u_datapath.u_module2_mxu.mxu_data_out;
+    int stall_cycles, hold_cycles, skid_cycles, accepted;
+    logic hold_q;
+    logic [255:0] hold_data_q;
+    // V1 Result FIFO telemetry
+    wire [4:0] fifo_cnt   = dut.u_datapath.u_module2_mxu.u_res_fifo.count_q;
+    wire       fifo_afull = dut.u_datapath.u_module2_mxu.u_res_fifo.almost_full;
+    int        max_fifo_cnt;
+    int        afull_cycles;
+    bit        long_stall_fired;
     //--------------------------------------------------------------------------
     // DUT Instantiation
     //--------------------------------------------------------------------------
@@ -107,6 +133,22 @@ logic [AXI_DATA_WIDTH-1:0] ddr3_input_ram [0:4095];
     logic [3:0]                ddr_wr_idx;
 
     initial begin
+        stall_pct = 25;
+        if (!$value$plusargs("STALL=%d", stall_pct)) stall_pct = 25;
+        rng = 32'hACE1ACE1;
+        if (!$value$plusargs("SEED=%d", rng)) rng = 32'hACE1ACE1;
+        ready_drv = 1'b1;
+        burst_left = 0;
+        rnd_w = 1'b1;
+        rnd_r = 1'b1;
+        mism = 0;
+    end
+
+    initial begin
+        $readmemh("C:/Users/risha/OneDrive/Documents/mdmSirResearch/golden_output.hex", golden);
+    end
+
+    initial begin
         for (int i = 0; i < 4096; i++) ddr3_input_ram[i] = 64'd0;
         for (int i = 0; i < 16; i++)   ddr3_out_buffer[i] = 64'd0;
         $readmemh("C:/Users/risha/OneDrive/Documents/mdmSirResearch/input_image.hex", ddr3_input_ram);
@@ -115,12 +157,26 @@ logic [AXI_DATA_WIDTH-1:0] ddr3_input_ram [0:4095];
     assign m_axi_arready = !axi_rd_active;
     assign m_axi_rresp   = 2'b00;
     assign m_axi_rdata   = ddr3_input_ram[axi_rd_idx];
-    assign m_axi_rvalid  = axi_rd_active;
+    assign m_axi_rvalid = axi_rd_active && m_axi_rvalid_q;
     assign m_axi_rlast   = axi_rd_active && (axi_rd_beats_left == 8'd0);
 
     assign m_axi_awready = 1'b1;
-    assign m_axi_wready  = 1'b1;
+    assign m_axi_wready = rnd_w;
     assign m_axi_bresp   = 2'b00;
+
+    // AXI R-channel source: random gaps are allowed before a beat is offered,
+    // but once RVALID is asserted it stays asserted until RVALID && RREADY.
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            m_axi_rvalid_q <= 1'b0;
+        end else if (!axi_rd_active) begin
+            m_axi_rvalid_q <= 1'b0;
+        end else if (m_axi_rvalid_q && !m_axi_rready) begin
+            m_axi_rvalid_q <= 1'b1;
+        end else begin
+            m_axi_rvalid_q <= rnd_r;
+        end
+    end
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -303,7 +359,8 @@ logic [AXI_DATA_WIDTH-1:0] ddr3_input_ram [0:4095];
                 end
             end
 
-            if (dut.u_datapath.u_module2_mxu.mxu_valid_out) begin
+            if (dut.u_datapath.u_module2_mxu.mxu_valid_out &&
+                dut.u_datapath.u_module2_mxu.vpu_ready_in) begin
                 $display("[TIME %0t] [MXU PSum] Vector Data: [%0d, %0d, %0d, %0d, %0d, %0d, %0d, %0d]",
                     $time,
                     $signed(dut.u_datapath.u_module2_mxu.mxu_data_out[0]),
@@ -373,7 +430,8 @@ logic [AXI_DATA_WIDTH-1:0] ddr3_input_ram [0:4095];
         $display("[TIME %0t ns] Launching Hardware Inference (REG_CONTROL = 1)...", $time);
         cpu_axi_lite_write(32'h00, 32'h0000_0001);
 
-        // Wait for accelerator completion
+        // Wait for accelerator completion; the independent watchdog below
+        // terminates a hung simulation with a fatal error.
         wait (accel_irq == 1'b1);
 
         $display("[TIME %0t ns] >> HARDWARE INTERRUPT (accel_irq) RECEIVED!", $time);
@@ -397,8 +455,128 @@ logic [AXI_DATA_WIDTH-1:0] ddr3_input_ram [0:4095];
         $display("  Hardware IRQ Fired        : %b", accel_irq);
         $display("=======================================================\n");
 
+        // Compare after all final writeback updates have settled.
+        @(negedge clk);
+        mism = 0;
+        for (int p = 0; p < 16; p++) begin
+            if ($isunknown(golden[p]) || (ddr3_out_buffer[p] !== golden[p])) begin
+                mism++;
+                $display("MISMATCH px%0d hw=%016h gold=%016h", p,
+                         ddr3_out_buffer[p], golden[p]);
+            end
+        end
+
+        $display("stall=%0d hold=%0d skid=%0d accepted=%0d ddr_wr=%0d mism=%0d errors=%0d",
+                 stall_cycles, hold_cycles, skid_cycles, accepted,
+                 ddr_wr_count, mism, check_errors);
+
+        if (mism == 0 && accepted == 16 && ddr_wr_count == 16 &&
+            stall_cycles > 0 && hold_cycles > 0 && skid_cycles > 0 &&
+            check_errors == 0) begin
+            $display("TB_PASS");
+        end else begin
+            $display("TB_FAIL");
+        end
+
+        if (hold_cycles == 0 || skid_cycles == 0)
+            $display("TB_WARN: required stall coverage was not observed");
+
         sim_done = 1'b1;
         $finish;
+    end
+
+    // Force the external VPU backpressure control. Verify this path exists
+    // and reaches the intended MXU ready input in the actual DUT hierarchy.
+    initial force dut.u_datapath.ext_vpu_stall_n = ready_drv;
+
+    // Change drivers away from the active sampling edge.
+    always @(negedge clk) begin
+        rng = rng ^ (rng << 13);
+        rng = rng ^ (rng >> 17);
+        rng = rng ^ (rng << 5);
+
+        if (rst) begin
+            ready_drv        = 1'b1;
+            rnd_w            = 1'b1;
+            rnd_r            = 1'b1;
+            burst_left       = 0;
+            long_stall_fired = 1'b0;
+        end else if (stall_pct == 0) begin
+            ready_drv = 1'b1;
+            rnd_w     = 1'b1;
+            rnd_r     = 1'b1;
+        end else begin
+            // Once the first MXU result arrives, inject one 420-cycle stall
+            // to fill the depth-16 FIFO to almost_full (11) and exercise
+            // sram_scratchpad's skid buffer and AGU backpressure.
+            if (!long_stall_fired && mv) begin
+                long_stall_fired = 1'b1;
+                ready_drv        = 1'b0;
+                burst_left       = 420;
+            end else if (burst_left > 0) begin
+                ready_drv = 1'b0;
+                burst_left--;
+            end else if (rng[31:28] == 0) begin
+                ready_drv  = 1'b0;
+                burst_left = 6 + rng[2:0];
+            end else begin
+                ready_drv = ((rng[23:16] % 100) >= stall_pct);
+            end
+
+            // Use 8-bit samples (0..255) for approximate stall probability.
+            rnd_w = ((rng[7:0]  % 100) >= stall_pct);
+            rnd_r = ((rng[15:8] % 100) >= stall_pct);
+        end
+    end
+
+    // Count accepted MXU outputs, FIFO depth, and verify held data on stall.
+    always @(posedge clk) begin
+        if (rst) begin
+            stall_cycles <= 0;
+            hold_cycles  <= 0;
+            skid_cycles  <= 0;
+            accepted     <= 0;
+            check_errors <= 0;
+            max_fifo_cnt <= 0;
+            afull_cycles <= 0;
+            hold_q       <= 1'b0;
+            hold_data_q  <= '0;
+        end else begin
+            if (!vr)
+                stall_cycles <= stall_cycles + 1;
+
+            if (mv && !vr) begin
+                hold_cycles <= hold_cycles + 1;
+                if (!hold_q)
+                    hold_data_q <= md;
+            end
+
+            if (mv && vr)
+                accepted <= accepted + 1;
+
+            if (dut.u_datapath.u_module3_sram.skid_valid_q)
+                skid_cycles <= skid_cycles + 1;
+
+            if (int'(fifo_cnt) > max_fifo_cnt)
+                max_fifo_cnt <= int'(fifo_cnt);
+
+            if (fifo_afull)
+                afull_cycles <= afull_cycles + 1;
+
+            if (hold_q && !(mv && (md === hold_data_q))) begin
+                check_errors <= check_errors + 1;
+                $error("[CHECK] MXU result changed or dropped during stall");
+            end
+
+            hold_q <= mv && !vr;
+        end
+    end
+
+    // Watchdog: fail loudly if IRQ never arrives or the simulation hangs.
+    initial begin
+        #2_000_000;
+        if (!sim_done)
+            $fatal(1, "TB_FAIL: timeout (possible dropped beat or deadlock)");
     end
 
 endmodule

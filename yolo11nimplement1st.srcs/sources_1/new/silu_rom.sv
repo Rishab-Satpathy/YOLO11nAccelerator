@@ -5,6 +5,7 @@
 // Description: 256-Entry x 8-Bit Signed Distributed LUTRAM for SiLU (Swish).
 //              Maps signed INT8 fixed-point input x (1.0 = 16 units) to
 //              signed INT8 output: SiLU(x) = x / (1 + exp(-x/16)).
+//              Includes synchronous enable (en) for backpressure stall safety.
 //------------------------------------------------------------------------------
 
 `timescale 1ns / 1ps
@@ -12,6 +13,7 @@
 
 module silu_rom (
     input  wire               clk,
+    input  wire               en,       // Pipeline step_en: holds data_out on stall
     input  wire signed [7:0]  addr_in,  // Signed INT8 index [-128, +127]
     output logic signed [7:0] data_out  // Signed INT8 SiLU(x) output
 );
@@ -45,9 +47,11 @@ module silu_rom (
 
     wire [7:0] unsigned_idx = addr_in;
 
-    // Single-cycle synchronous LUTRAM read
+    // Single-cycle synchronous LUTRAM read with stall freeze
     always_ff @(posedge clk) begin
-        data_out <= rom_table[unsigned_idx];
+        if (en) begin
+            data_out <= rom_table[unsigned_idx];
+        end
     end
 
 endmodule

@@ -102,6 +102,7 @@ module vpu_channel_slice (
 
     silu_rom u_silu_rom (
         .clk      (clk),
+        .en       (step_en),
         .addr_in  (rom_addr_comb),
         .data_out (rom_dout_s2)
     );
