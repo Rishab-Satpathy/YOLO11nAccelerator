@@ -53,7 +53,8 @@ module sram_scratchpad #(
     output wire [WIN_TAPS-1:0]                   mxu_pad_mask_s0_out,
     output wire [WIN_TAPS-1:0]                   mxu_pad_mask_s1_out,
     output wire signed [WIN_TAPS-1:0][7:0]       mxu_act_stream_0_out,
-    output wire signed [WIN_TAPS-1:0][7:0]       mxu_act_stream_1_out
+    output wire signed [WIN_TAPS-1:0][7:0]       mxu_act_stream_1_out,
+    output wire                                  sram_idle
 );
 
     //--------------------------------------------------------------------------
@@ -182,6 +183,7 @@ module sram_scratchpad #(
     assign mxu_pad_mask_s1_out  = skid_valid_q ? skid_pad_s1_q   : s1_pad_s1_q;
     assign mxu_act_stream_0_out = skid_valid_q ? skid_act_s0_q   : bram_dout_a;
     assign mxu_act_stream_1_out = skid_valid_q ? skid_act_s1_q   : bram_dout_b;
-
+    assign sram_idle = !s1_valid_q && !skid_valid_q;
+    
 endmodule
 `default_nettype wire

@@ -26,6 +26,7 @@ module im2col_mxu_top #(
     input  wire                                start,
     output wire                                busy,
     output wire                                done,
+    output wire                                sram_idle,
 
     // Module 5: DMA Descriptors & Status
     input  wire                                dma_rd_start,
@@ -59,6 +60,8 @@ module im2col_mxu_top #(
 
     // Module 2: Weight Ring Buffer Preload Interface
     input  wire [NUM_COLS-1:0]                 weight_wr_en,
+    input  wire                                weight_wr_buf_sel,
+    input  wire                                weight_rd_buf_sel,
     input  wire [4:0]                          weight_wr_addr,
     input  wire signed [17:0][7:0]             weight_wr_data,
 
@@ -244,6 +247,7 @@ module im2col_mxu_top #(
     ) u_module3_sram (
         .clk                  (clk),
         .rst                  (rst),
+        .sram_idle (sram_idle),
         .compute_buf_sel      (compute_buf_sel),
         .dma_buf_sel          (dma_buf_sel),
         .dma_wr_en            (dma_to_sram_wr_en),
@@ -288,6 +292,8 @@ module im2col_mxu_top #(
         .weight_wr_data  (weight_wr_data),
         .vpu_ready_in    (vpu_to_mxu_ready),
         .mxu_valid_out   (mxu_valid_out),
+        .weight_wr_buf_sel (weight_wr_buf_sel),
+        .weight_rd_buf_sel (weight_rd_buf_sel),
         .mxu_data_out    (mxu_data_out)
     );
 

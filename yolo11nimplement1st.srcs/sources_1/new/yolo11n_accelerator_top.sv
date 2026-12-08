@@ -73,18 +73,28 @@ module yolo11n_accelerator_top #(
 
     // Weight Preload Side-Channel (For Testbench Preloading)
     input  wire [NUM_COLS-1:0]         weight_wr_en,
+    input  wire                        weight_wr_buf_sel,
     input  wire [4:0]                  weight_wr_addr,
     input  wire signed [17:0][7:0]     weight_wr_data
 );
 
-    // Configuration Wires from Module 6
-    wire                               cfg_layer_start;
+    // Configuration Wires from Module 6 (Decoupled Queue Heads)
+    wire                               soft_reset;
+    wire                               engines_busy;
+    wire                               all_tiles_done;
+
+    wire                               rd_q_empty,   rd_q_pop;
+    wire                               comp_q_empty, comp_q_pop;
+    wire                               wr_q_empty,   wr_q_pop;
+
     wire [31:0]                        cfg_dma_src;
     wire [31:0]                        cfg_dma_dst;
     wire [15:0]                        cfg_dma_beats;
+    wire [15:0]                        cfg_dma_wr_beats;
     wire [18:0]                        cfg_plane_stride;
     wire [9:0]                         cfg_h_in, cfg_w_in, cfg_h_out, cfg_w_out, cfg_c_in;
     wire [1:0]                         cfg_stride, cfg_pad;
+    wire                               cfg_weight_buf_sel;
     wire signed [NUM_COLS-1:0][31:0]   cfg_bias;
     wire signed [NUM_COLS-1:0][15:0]   cfg_mult;
     wire [NUM_COLS-1:0][4:0]           cfg_shift;
@@ -95,7 +105,8 @@ module yolo11n_accelerator_top #(
     wire                               dma_buf_sel;
     wire                               comp_start;
     wire                               dma_rd_start;
-    wire                               layer_done;
+    wire                               dma_wr_start;
+    wire                               sram_idle;
 
     // Status Tokens from Datapath
     wire                               dma_rd_done;
@@ -105,69 +116,89 @@ module yolo11n_accelerator_top #(
     wire                               dma_rd_busy;
     wire                               dma_wr_busy;
 
+    wire                               sys_rst = rst || soft_reset;
+
     //--------------------------------------------------------------------------
-    // Instantiate Module 6: Instruction Dispatcher
+    // Instantiate Module 6: Multi-Engine Command Dispatcher
     //--------------------------------------------------------------------------
     instruction_dispatcher #(
         .AXI_ADDR_WIDTH (AXI_ADDR_WIDTH),
         .AXI_DATA_WIDTH (32),
-        .NUM_COLS       (NUM_COLS)
+        .NUM_COLS       (NUM_COLS),
+        .CMD_Q_DEPTH    (4)
     ) u_module6_dispatcher (
-        .clk                   (clk),
-        .rst                   (rst),
-        .s_axi_awaddr          (s_axi_awaddr),
-        .s_axi_awvalid         (s_axi_awvalid),
-        .s_axi_awready         (s_axi_awready),
-        .s_axi_wdata           (s_axi_wdata),
-        .s_axi_wstrb           (s_axi_wstrb),
-        .s_axi_wvalid          (s_axi_wvalid),
-        .s_axi_wready          (s_axi_wready),
-        .s_axi_bresp           (s_axi_bresp),
-        .s_axi_bvalid          (s_axi_bvalid),
-        .s_axi_bready          (s_axi_bready),
-        .s_axi_araddr          (s_axi_araddr),
-        .s_axi_arvalid         (s_axi_arvalid),
-        .s_axi_arready         (s_axi_arready),
-        .s_axi_rdata           (s_axi_rdata),
-        .s_axi_rresp           (s_axi_rresp),
-        .s_axi_rvalid          (s_axi_rvalid),
-        .s_axi_rready          (s_axi_rready),
-        .layer_complete_pulse  (layer_done),
-        .accel_busy            (),
-        .accel_irq             (accel_irq),
-        .cfg_layer_start_pulse (cfg_layer_start),
-        .cfg_dma_src_addr      (cfg_dma_src),
-        .cfg_dma_dst_addr      (cfg_dma_dst),
-        .cfg_dma_beats         (cfg_dma_beats),
-        .cfg_plane_stride      (cfg_plane_stride),
-        .cfg_h_in              (cfg_h_in),
-        .cfg_w_in              (cfg_w_in),
-        .cfg_h_out             (cfg_h_out),
-        .cfg_w_out             (cfg_w_out),
-        .cfg_c_in              (cfg_c_in),
-        .cfg_stride            (cfg_stride),
-        .cfg_pad               (cfg_pad),
-        .cfg_bias              (cfg_bias),
-        .cfg_mult              (cfg_mult),
-        .cfg_shift             (cfg_shift),
-        .cfg_zero_point        (cfg_zp)
+        .clk                  (clk),
+        .rst                  (rst),
+        .s_axi_awaddr         (s_axi_awaddr),
+        .s_axi_awvalid        (s_axi_awvalid),
+        .s_axi_awready        (s_axi_awready),
+        .s_axi_wdata          (s_axi_wdata),
+        .s_axi_wstrb          (s_axi_wstrb),
+        .s_axi_wvalid         (s_axi_wvalid),
+        .s_axi_wready         (s_axi_wready),
+        .s_axi_bresp          (s_axi_bresp),
+        .s_axi_bvalid         (s_axi_bvalid),
+        .s_axi_bready         (s_axi_bready),
+        .s_axi_araddr         (s_axi_araddr),
+        .s_axi_arvalid        (s_axi_arvalid),
+        .s_axi_arready        (s_axi_arready),
+        .s_axi_rdata          (s_axi_rdata),
+        .s_axi_rresp          (s_axi_rresp),
+        .s_axi_rvalid         (s_axi_rvalid),
+        .s_axi_rready         (s_axi_rready),
+        .all_tiles_done_pulse (all_tiles_done),
+        .engines_busy         (engines_busy),
+        .soft_reset_out       (soft_reset),
+        .accel_busy           (),
+        .accel_irq            (accel_irq),
+        .rd_q_empty           (rd_q_empty),
+        .rd_q_pop             (rd_q_pop),
+        .cfg_dma_src_addr     (cfg_dma_src),
+        .cfg_dma_beats        (cfg_dma_beats),
+        .comp_q_empty         (comp_q_empty),
+        .comp_q_pop           (comp_q_pop),
+        .cfg_plane_stride     (cfg_plane_stride),
+        .cfg_h_in             (cfg_h_in),
+        .cfg_w_in             (cfg_w_in),
+        .cfg_h_out            (cfg_h_out),
+        .cfg_w_out            (cfg_w_out),
+        .cfg_c_in             (cfg_c_in),
+        .cfg_stride           (cfg_stride),
+        .cfg_pad              (cfg_pad),
+        .cfg_weight_buf_sel   (cfg_weight_buf_sel),
+        .wr_q_empty           (wr_q_empty),
+        .wr_q_pop             (wr_q_pop),
+        .cfg_dma_dst_addr     (cfg_dma_dst),
+        .cfg_dma_wr_beats     (cfg_dma_wr_beats),
+        .cfg_bias             (cfg_bias),
+        .cfg_mult             (cfg_mult),
+        .cfg_shift            (cfg_shift),
+        .cfg_zero_point       (cfg_zp)
     );
 
     //--------------------------------------------------------------------------
-    // Instantiate Module 7: Sync Barrier Unit
+    // Instantiate Module 7: Token-Credit DAE Sync Barrier
     //--------------------------------------------------------------------------
     sync_barrier u_module7_barrier (
-        .clk                    (clk),
-        .rst                    (rst),
-        .layer_start_in         (cfg_layer_start),
-        .dma_rd_done_in         (dma_rd_done),
-        .comp_done_in           (comp_done),
-        .dma_wr_done_in         (dma_wr_done),
-        .compute_buf_sel_out    (compute_buf_sel),
-        .dma_buf_sel_out        (dma_buf_sel),
-        .comp_start_pulse_out   (comp_start),
-        .dma_rd_start_pulse_out (dma_rd_start),
-        .layer_done_pulse_out   (layer_done)
+        .clk                      (clk),
+        .rst                      (sys_rst),
+        .rd_q_empty_in            (rd_q_empty),
+        .rd_q_pop_out             (rd_q_pop),
+        .comp_q_empty_in          (comp_q_empty),
+        .comp_q_pop_out           (comp_q_pop),
+        .wr_q_empty_in            (wr_q_empty),
+        .wr_q_pop_out             (wr_q_pop),
+        .dma_rd_done_in           (dma_rd_done),
+        .agu_done_in              (comp_done),
+        .sram_idle_in             (sram_idle),
+        .dma_wr_done_in           (dma_wr_done),
+        .compute_buf_sel_out      (compute_buf_sel),
+        .dma_buf_sel_out          (dma_buf_sel),
+        .dma_rd_start_pulse_out   (dma_rd_start),
+        .comp_start_pulse_out     (comp_start),
+        .dma_wr_start_pulse_out   (dma_wr_start),
+        .engines_busy_out         (engines_busy),
+        .all_tiles_done_pulse_out (all_tiles_done)
     );
 
     //--------------------------------------------------------------------------
@@ -184,19 +215,22 @@ module yolo11n_accelerator_top #(
         .WIN_TAPS         (WIN_TAPS)
     ) u_datapath (
         .clk                (clk),
-        .rst                (rst),
+        .rst(sys_rst),
         .start              (comp_start),
         .busy               (comp_busy),
-        .done               (comp_done),
+        .done(comp_done),
+        .sram_idle(sram_idle),
+        .dma_wr_start(dma_wr_start),
         .dma_rd_start       (dma_rd_start),
         .dma_rd_base_addr   (cfg_dma_src),
         .dma_rd_total_beats (cfg_dma_beats),
+        .weight_wr_buf_sel  (weight_wr_buf_sel),
         .cfg_xor_shift_en   (1'b1),
         .dma_rd_busy        (dma_rd_busy),
         .dma_rd_done        (dma_rd_done),
-        .dma_wr_start       (cfg_layer_start),
         .dma_wr_base_addr   (cfg_dma_dst),
-        .dma_wr_total_beats (16'd16),
+        .weight_rd_buf_sel(cfg_weight_buf_sel),
+        .dma_wr_total_beats(cfg_dma_wr_beats),
         .dma_wr_busy        (dma_wr_busy),
         .dma_wr_done        (dma_wr_done),
         .compute_buf_sel    (compute_buf_sel),

@@ -27,11 +27,13 @@ module matrix_engine_mxu_path_b #(
     input  wire signed [8:0][7:0]             act_stream_1_in,  // Upper channel half
 
     //--------------------------------------------------------------------------
-    // Weight Ring Buffer Configuration Interface
+    // Ping-Pong Weight Ring Buffer Configuration Interface
     //--------------------------------------------------------------------------
     input  wire [NUM_COLS-1:0]                weight_wr_en,
+    input  wire                               weight_wr_buf_sel, // 0 = Ping, 1 = Pong
     input  wire [4:0]                         weight_wr_addr,
     input  wire signed [TAPS-1:0][7:0]        weight_wr_data,
+    input  wire                               weight_rd_buf_sel, // Active bank for compute
 
     //--------------------------------------------------------------------------
     // Module 4 (VPU) Elastic Valid/Ready Interface
@@ -72,8 +74,8 @@ module matrix_engine_mxu_path_b #(
     //--------------------------------------------------------------------------
     // 3. Parallel Columns (8 Filter Columns x 18 Taps = 144 MACs)
     //--------------------------------------------------------------------------
-    logic signed [TAPS-1:0][7:0]     col_weights   [NUM_COLS];
-    logic [NUM_COLS-1:0]             col_valid_out;
+    logic signed [TAPS-1:0][7:0]      col_weights   [NUM_COLS];
+    logic [NUM_COLS-1:0]              col_valid_out;
     logic signed [NUM_COLS-1:0][31:0] pe_data_out;
 
     genvar c;
@@ -88,8 +90,10 @@ module matrix_engine_mxu_path_b #(
                 .clk        (clk),
                 .rst_n      (rst_n),
                 .wr_en      (weight_wr_en[c]),
+                .wr_buf_sel (weight_wr_buf_sel),
                 .wr_addr    (weight_wr_addr),
                 .wr_data    (weight_wr_data),
+                .rd_buf_sel (weight_rd_buf_sel),
                 .step_en    (step_active),
                 .rewind     (agu_row_last_in && step_active),
                 .weight_out (col_weights[c])
